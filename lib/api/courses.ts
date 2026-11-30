@@ -1,6 +1,19 @@
 import { apiClient } from "./client";
 import type { ApiResponse, Course, CourseDetails, Video } from "./types";
 
+// What POST /courses/:id/purchase returns (amounts as decimal strings, e.g. "3500.00")
+export interface CoursePurchaseQuote {
+    order_id?: string;
+    kind?: "course" | "web_addon";
+    web_option?: "none" | "included" | "paid";
+    app_price?: string;
+    web_addon_price?: string;
+    includes_web_access?: boolean;
+    total?: string;
+    // add_web_access on a course whose website access is free: granted, no order
+    web_access_granted?: boolean;
+}
+
 // Courses API Services
 export const coursesApi = {
     // Get all courses (public)
@@ -86,17 +99,30 @@ export const coursesApi = {
     },
 
     // Purchase course - creates order and returns order_id for payment
-    purchase: async (courseId: string): Promise<ApiResponse<{ order_id: string }>> => {
-        return apiClient.post<{ order_id: string }>(`/courses/${courseId}/purchase`);
+    // { include_web_addon } buys the course (+ optional website add-on);
+    // { add_web_access } adds website access to a course owned in the app.
+    // The server computes the total from its own prices.
+    purchase: async (
+        courseId: string,
+        options: { include_web_addon?: boolean; add_web_access?: boolean } = {}
+    ): Promise<ApiResponse<CoursePurchaseQuote>> => {
+        return apiClient.post<CoursePurchaseQuote>(`/courses/${courseId}/purchase`, options);
     },
 
-    // Grant course access to a user (Admin only)
+    // Grant course access (Admin only): pick a user by user_id, or enroll by
+    // email. An email with no account needs first_name/last_name; the account
+    // is then created and emailed a link to set its password.
     grantAccess: async (
         courseId: string,
         data: {
-            user_id: string;
+            user_id?: string;
+            email?: string;
+            first_name?: string;
+            last_name?: string;
             access_start: string;
             access_end: string;
+            // Also allow website playback (default: app only)
+            web_access?: boolean;
         }
     ): Promise<ApiResponse<any>> => {
         return apiClient.post<any>(`/courses/${courseId}/grant-access`, data);

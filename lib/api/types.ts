@@ -7,6 +7,20 @@ export interface ApiResponse<T = any> {
     error?: string;
 }
 
+// What apiClient throws for a non-2xx response (client.ts sets .data)
+export interface ApiClientError {
+    message?: string;
+    data?: {
+        code?: string;
+        message?: string;
+        // USER_EXISTS: which field matched ("email" or "phone")
+        field?: string;
+        // express-validator failures: first entry is the most useful message
+        errors?: { msg?: string; path?: string }[];
+        data?: { existing_user?: User };
+    };
+}
+
 // Auth Types
 export interface User {
     id: string;
@@ -14,6 +28,11 @@ export interface User {
     first_name: string;
     last_name: string;
     role?: "user" | "admin";
+    is_active?: boolean;
+    email_verified?: boolean;
+    // Optional mobile number, stored as +91…; verified once SMS codes exist
+    phone?: string | null;
+    phone_verified?: boolean;
     user_type?: "student" | "business_owner" | null;
     kyc_status?: "verified" | "pending" | "rejected" | null;
     product_kyc_status?: "verified" | "pending" | "rejected" | null;
@@ -65,6 +84,23 @@ export interface AuthResponse {
     deviceInfo?: DeviceInfo;
 }
 
+// Sign-up step 1 / email verification: a 6-digit code was emailed
+export interface CodeChallenge {
+    challenge_id: string;
+    destination?: string; // masked email, e.g. "jo*****@gmail.com"
+    expires_in_seconds: number;
+    resend_after_seconds: number;
+    already_verified?: boolean;
+}
+
+export interface SignupStartRequest {
+    email: string;
+    password: string;
+    first_name: string;
+    last_name: string;
+    phone?: string;
+}
+
 export type UserType =
     | "guest"
     | "student"
@@ -93,7 +129,12 @@ export interface Course {
     name: string;
     slug: string;
     description?: string;
+    // price = app_price (kept for older screens)
     price: number;
+    // Android app price (required)
+    app_price?: number | string;
+    // Website add-on: null/empty = no website option, 0 = included free, > 0 = optional add-on
+    web_addon_price?: number | string | null;
     cover_image?: string;
     is_featured?: boolean;
     created_at?: string;

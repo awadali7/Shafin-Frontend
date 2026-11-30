@@ -27,6 +27,8 @@ interface AuthContextType {
     isAuth: boolean;
     login: (data: LoginRequest) => Promise<void>;
     register: (data: RegisterRequest) => Promise<void>;
+    // Sign-up step 2: confirm the emailed code (creates the account, logs in)
+    completeSignup: (challengeId: string, code: string) => Promise<void>;
     logout: () => Promise<void>;
     updateUser: (data: UpdateProfileRequest) => Promise<void>;
     refreshProfile: () => Promise<void>;
@@ -134,6 +136,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
     };
 
+    // Sign-up with an emailed code: step 2
+    const completeSignup = async (challengeId: string, code: string) => {
+        const response = await authApi.signupVerify(challengeId, code);
+        if (response.success && response.data) {
+            setUser(response.data.user);
+        } else {
+            throw new Error(response.message || "Sign-up failed");
+        }
+    };
+
     // Logout function
     const logout = async () => {
         try {
@@ -166,6 +178,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAuth: !!user && isAuthenticated(),
         login,
         register,
+        completeSignup,
         logout,
         updateUser,
         refreshProfile,

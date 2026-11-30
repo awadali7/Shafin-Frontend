@@ -15,8 +15,11 @@ import {
     FileText,
     Download,
     Loader2,
+    Smartphone,
+    Monitor,
 } from "lucide-react";
 import { coursesApi } from "@/lib/api/courses";
+import VerifyEmailModal from "@/components/VerifyEmailModal";
 import { progressApi } from "@/lib/api/progress";
 import { paymentsApi } from "@/lib/api/payments";
 import { useAuth } from "@/contexts/AuthContext";
@@ -76,6 +79,14 @@ export default function CourseDetailClient() {
     const [isLoginDrawerOpen, setIsLoginDrawerOpen] = useState(false);
     const [isRegisterDrawerOpen, setIsRegisterDrawerOpen] = useState(false);
     const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+    // Checkout: "Also get website access (+₹X)"
+    const [includeWebAddon, setIncludeWebAddon] = useState(false);
+    // Does the user's purchase include website playback? (app-only otherwise)
+    const [webAccess, setWebAccess] = useState(false);
+    // Purchase refused until the account's email is verified: retry after
+    const [pendingPurchase, setPendingPurchase] = useState<
+        { include_web_addon?: boolean; add_web_access?: boolean } | null
+    >(null);
     const [showCourseTermsModal, setShowCourseTermsModal] = useState(false);
 
     const getBackendBaseUrl = () => {
@@ -365,14 +376,16 @@ export default function CourseDetailClient() {
                                     )
                                         ? enrolledCoursesResponse.data
                                         : [];
-                                    const userHasAccess = enrolledCourses.some(
+                                    const enrolledEntry = enrolledCourses.find(
                                         (enrolled: any) =>
                                             enrolled.course_id ===
                                                 courseResponse.data?.id ||
                                             enrolled.id ===
                                                 courseResponse.data?.id
                                     );
-                                    setHasAccess(userHasAccess);
+                                    setHasAccess(Boolean(enrolledEntry));
+                                    // Older API without the flag: treat as website access
+                                    setWebAccess(enrolledEntry?.web_access !== false);
                                 }
                             } catch (err) {
                                 // If API call fails, fall back to checking video unlock status
@@ -415,12 +428,13 @@ export default function CourseDetailClient() {
                         )
                             ? enrolledCoursesResponse.data
                             : [];
-                        const userHasAccess = enrolledCourses.some(
+                        const enrolledEntry = enrolledCourses.find(
                             (enrolled: any) =>
                                 enrolled.course_id === course.id ||
                                 enrolled.id === course.id
                         );
-                        setHasAccess(userHasAccess);
+                        setHasAccess(Boolean(enrolledEntry));
+                        setWebAccess(enrolledEntry?.web_access !== false);
                     } else {
                         // Fallback: check if any video after first is unlocked
                         const hasPurchasedAccess = videos.some(
@@ -545,7 +559,9 @@ export default function CourseDetailClient() {
         });
     }
 
-    const handlePurchaseCourse = async () => {
+    const startCoursePurchase = async (
+        purchaseOptions: { include_web_addon?: boolean; add_web_access?: boolean } = {}
+    ) => {
         if (!course || !user) {
             if (!user) {
                 handleOpenLoginDrawer();
@@ -557,7 +573,16 @@ export default function CourseDetailClient() {
 
         try {
             // Create course purchase order
-            const purchaseResponse = await coursesApi.purchase(course.id);
+            const purchaseResponse = await coursesApi.purchase(
+                course.id,
+                purchaseOptions
+            );
+            // Website access included free with this course: granted, no payment
+            if (purchaseResponse.data?.web_access_granted) {
+                setIsProcessingPayment(false);
+                window.location.reload();
+                return;
+            }
             const orderId = purchaseResponse.data?.order_id;
             if (!orderId)
                 throw new Error("Failed to create course purchase order");
@@ -587,7 +612,9 @@ export default function CourseDetailClient() {
                 amount: rp.data.amount,
                 currency: rp.data.currency,
                 name: "DiagTools",
-                description: `Course: ${course.name}`,
+                description: purchaseOptions.add_web_access
+                    ? `Website access: ${course.name}`
+                    : `Course: ${course.name}`,
                 order_id: rp.data.razorpay_order_id,
                 handler: async (response) => {
                     try {
@@ -666,6 +693,12 @@ export default function CourseDetailClient() {
                 return;
             }
 
+            // Accounts verify their email (6-digit code) before buying
+            if (errorResponse.requires_email_verification === true) {
+                setPendingPurchase(purchaseOptions);
+                return;
+            }
+
             // Check for Student KYC requirement
             if (errorResponse.requires_kyc === true || errorResponse.requires_student_kyc === true) {
                 // Redirect to Student KYC page with redirect path
@@ -699,6 +732,29 @@ export default function CourseDetailClient() {
         }
     };
 
+    // Buy the course, with the website add-on if the box is ticked
+    const handlePurchaseCourse = () =>
+        startCoursePurchase({ include_web_addon: includeWebAddon });
+
+    // App-only owner adds website playback later
+    const handleAddWebAccess = () => startCoursePurchase({ add_web_access: true });
+
+    // Prices for display; the server computes the real total
+    const appPrice = Number(course?.app_price ?? course?.price ?? 0) || 0;
+    const rawAddon = course?.web_addon_price;
+    const addonPrice =
+        rawAddon === null || rawAddon === undefined || rawAddon === ""
+            ? null
+            : Number(rawAddon);
+    const webOption: "none" | "included" | "paid" =
+        addonPrice === null ? "none" : addonPrice === 0 ? "included" : "paid";
+    const checkoutTotal =
+        appPrice + (webOption === "paid" && includeWebAddon ? addonPrice ?? 0 : 0);
+    const rupees = (amount: number) => `₹${amount.toFixed(2)}`;
+
+    // Owns the course but only in the Android app: paid lessons don't play here
+    const appOnly = hasAccess && !webAccess && user?.role !== "admin";
+
     const isVideoLocked = (video: Video, index: number) => {
         // First video (order_index === 0) is always FREE and unlocked
         if (video.order_index === 0 || index === 0) {
@@ -707,6 +763,11 @@ export default function CourseDetailClient() {
 
         // For videos after the first one, check unlock status
         const videoData = video as any;
+
+        // Bought for the Android app only: the website doesn't play paid lessons
+        if (appOnly) {
+            return true;
+        }
 
         // If user has course access (hasAccess state), unlock all videos
         // This handles the case where user has access but backend hasn't created progress records for all videos yet
@@ -960,13 +1021,20 @@ export default function CourseDetailClient() {
                                 ) ? (
                                     <div className="absolute inset-0 flex items-center justify-center bg-black/80">
                                         <div className="text-center px-4">
-                                            <Lock className="w-16 h-16 text-white mx-auto mb-4" />
+                                            {appOnly ? (
+                                                <Smartphone className="w-16 h-16 text-white mx-auto mb-4" />
+                                            ) : (
+                                                <Lock className="w-16 h-16 text-white mx-auto mb-4" />
+                                            )}
                                             <h3 className="text-xl font-semibold text-white mb-2">
-                                                This video is locked
+                                                {appOnly
+                                                    ? "Watch in the DiagTools app"
+                                                    : "This video is locked"}
                                             </h3>
                                             <p className="text-gray-300 mb-4">
-                                                Purchase this course to unlock
-                                                all videos
+                                                {appOnly
+                                                    ? "Your purchase plays in the DiagTools Android app. Log in there with this account."
+                                                    : "Purchase this course to unlock all videos"}
                                             </p>
                                             {!user ? (
                                                 <button
@@ -977,6 +1045,23 @@ export default function CourseDetailClient() {
                                                 >
                                                     <span>
                                                         Login to Purchase
+                                                    </span>
+                                                </button>
+                                            ) : appOnly && webOption !== "none" ? (
+                                                <button
+                                                    onClick={handleAddWebAccess}
+                                                    disabled={isProcessingPayment}
+                                                    className="px-6 py-3 bg-brand-red text-white rounded-lg font-medium hover:bg-red-800 transition-all duration-300 inline-flex items-center gap-2 mx-auto disabled:opacity-50 disabled:cursor-not-allowed"
+                                                >
+                                                    {isProcessingPayment ? (
+                                                        <Loader2 className="w-5 h-5 animate-spin" />
+                                                    ) : (
+                                                        <Monitor className="w-5 h-5" />
+                                                    )}
+                                                    <span>
+                                                        {webOption === "paid"
+                                                            ? `Also watch on the website (+${rupees(addonPrice ?? 0)})`
+                                                            : "Turn on website access (free)"}
                                                     </span>
                                                 </button>
                                             ) : hasAccess ? (
@@ -1457,6 +1542,35 @@ export default function CourseDetailClient() {
                             <h3 className="text-base sm:text-lg font-semibold text-slate-900 mb-3 sm:mb-4">
                                 Course Content
                             </h3>
+                            {appOnly && (
+                                <div className="mb-4 p-4 rounded-xl border border-blue-200 bg-blue-50 text-sm">
+                                    <p className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                                        <Smartphone className="w-4 h-4 text-blue-700" />
+                                        You own this course in the app
+                                    </p>
+                                    <p className="mt-1 text-gray-700">
+                                        Watch it in the DiagTools Android app on your phone. The first
+                                        lesson also plays here as a preview.
+                                    </p>
+                                    {webOption !== "none" && (
+                                        <button
+                                            onClick={handleAddWebAccess}
+                                            disabled={isProcessingPayment}
+                                            className="mt-3 w-full px-4 py-2.5 bg-brand-red text-white rounded-lg font-medium hover:bg-red-800 transition-all duration-300 inline-flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                                        >
+                                            {isProcessingPayment ? (
+                                                <Loader2 className="w-4 h-4 animate-spin" />
+                                            ) : (
+                                                <Monitor className="w-4 h-4" />
+                                            )}
+                                            {webOption === "paid"
+                                                ? `Add website access (+${rupees(addonPrice ?? 0)})`
+                                                : "Turn on website access (free)"}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+
                             {!hasAccess && (
                                 <div className="mb-4 p-4 bg-[#B00000]/10 rounded-xl border border-[#B00000]/30">
                                     <div className="flex items-center justify-between mb-3">
@@ -1469,16 +1583,58 @@ export default function CourseDetailClient() {
                                                 {videos.length} lessons
                                             </p>
                                         </div>
-                                        <div className="text-2xl font-bold text-[#B00000]">
-                                            ₹
-                                            {(typeof course.price === "number"
-                                                ? course.price
-                                                : parseFloat(
-                                                      String(
-                                                          course.price || "0"
-                                                      )
-                                                  )
-                                            ).toFixed(2)}
+                                        <div className="text-2xl font-bold text-brand-red">
+                                            {rupees(checkoutTotal)}
+                                        </div>
+                                    </div>
+
+                                    {/* What the price buys: the app, and the optional website add-on */}
+                                    <div className="mb-3 space-y-2 text-sm">
+                                        <div className="flex items-center justify-between text-slate-800">
+                                            <span className="inline-flex items-center gap-1.5">
+                                                <Smartphone className="w-4 h-4 text-brand-red" />
+                                                Android app (1 phone)
+                                            </span>
+                                            <span>{rupees(appPrice)}</span>
+                                        </div>
+                                        {webOption === "paid" && (
+                                            <label className="flex items-start justify-between gap-3 p-2 rounded-lg bg-white border border-gray-200 cursor-pointer">
+                                                <span className="inline-flex items-start gap-2">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={includeWebAddon}
+                                                        onChange={(e) => setIncludeWebAddon(e.target.checked)}
+                                                        className="mt-0.5 h-4 w-4 accent-brand-red"
+                                                    />
+                                                    <span>
+                                                        Also get website access
+                                                        <span className="block text-xs text-gray-500">
+                                                            Watch on diagtools.in too
+                                                        </span>
+                                                    </span>
+                                                </span>
+                                                <span className="whitespace-nowrap">
+                                                    +{rupees(addonPrice ?? 0)}
+                                                </span>
+                                            </label>
+                                        )}
+                                        {webOption === "included" && (
+                                            <div className="flex items-center justify-between text-slate-800">
+                                                <span className="inline-flex items-center gap-1.5">
+                                                    <Monitor className="w-4 h-4 text-brand-red" />
+                                                    Website access
+                                                </span>
+                                                <span className="text-green-700">Included</span>
+                                            </div>
+                                        )}
+                                        {webOption === "none" && (
+                                            <p className="text-xs text-gray-500">
+                                                This course plays in the DiagTools Android app only.
+                                            </p>
+                                        )}
+                                        <div className="flex items-center justify-between pt-2 border-t border-brand-red/20 font-semibold text-slate-900">
+                                            <span>Total</span>
+                                            <span>{rupees(checkoutTotal)}</span>
                                         </div>
                                     </div>
 
@@ -1506,7 +1662,9 @@ export default function CourseDetailClient() {
                                                 </>
                                             ) : (
                                                 <>
-                                                    <span>Purchase Course</span>
+                                                    <span>
+                                                        Purchase · {rupees(checkoutTotal)}
+                                                    </span>
                                                 </>
                                             )}
                                         </button>
@@ -1641,6 +1799,18 @@ export default function CourseDetailClient() {
                     handleOpenLoginDrawer();
                 }}
             />
+
+            {pendingPurchase && (
+                <VerifyEmailModal
+                    email={user?.email}
+                    onClose={() => setPendingPurchase(null)}
+                    onVerified={() => {
+                        const retry = pendingPurchase;
+                        setPendingPurchase(null);
+                        startCoursePurchase(retry);
+                    }}
+                />
+            )}
 
             {/* Course Terms Modal */}
             <CourseTermsModal

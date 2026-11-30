@@ -30,6 +30,7 @@ import {
     FileText,
     Upload,
     File as FileIcon,
+    KeyRound,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
@@ -44,6 +45,7 @@ import { AdminTabs } from "@/components/admin/AdminTabs";
 import { DashboardTab } from "@/components/admin/DashboardTab";
 import { UsersTab } from "@/components/admin/UsersTab";
 import { RequestsTab } from "@/components/admin/RequestsTab";
+import { CourseAccessTab } from "@/components/admin/CourseAccessTab";
 import { CoursesTab } from "@/components/admin/CoursesTab";
 import { BlogsTab } from "@/components/admin/BlogsTab";
 import { KYCTab } from "@/components/admin/KYCTab";
@@ -66,6 +68,7 @@ import { formatDate, generateSlug } from "@/components/admin/utils";
 import { StatusBadge } from "@/components/admin/StatusBadge";
 import { ImageCropper } from "@/components/ui/ImageCropper";
 import type {
+    ApiClientError,
     DashboardStats,
     User,
     Course,
@@ -80,6 +83,7 @@ type AdminTab =
     | "dashboard"
     | "users"
     | "requests"
+    | "course_access"
     | "courses"
     | "blogs"
     | "kyc"
@@ -96,7 +100,7 @@ type AdminTab =
     | "settings";
 
 const VALID_TABS: AdminTab[] = [
-    "dashboard", "users", "requests", "courses", "blogs",
+    "dashboard", "users", "requests", "course_access", "courses", "blogs",
     "kyc", "product_kyc", "products", "offer_products", "orders", "digital_files", "gallery", "product_extra_info", "courier_boxes", "landing_banners", "app_data", "settings",
 ];
 
@@ -129,7 +133,8 @@ function AdminPageContent() {
         router.replace(`/admin?${params.toString()}`, { scroll: false });
     };
     const [stats, setStats] = useState<DashboardStats | null>(null);
-    const [users, setUsers] = useState<User[]>([]);
+    // Bumped after a user is created/edited/deleted; UsersTab reloads its page
+    const [usersRefreshKey, setUsersRefreshKey] = useState(0);
     const [coursePurchases, setCoursePurchases] = useState<CoursePurchase[]>([]);
     const [courses, setCourses] = useState<Course[]>([]);
     const [blogPosts, setBlogPosts] = useState<BlogPost[]>([]);
@@ -151,9 +156,20 @@ function AdminPageContent() {
         first_name: "",
         last_name: "",
         role: "user" as "user" | "admin",
+        is_active: true,
+        phone: "", // optional mobile number
     });
     const [isSubmittingUser, setIsSubmittingUser] = useState(false);
     const [userFormSuccess, setUserFormSuccess] = useState<string | null>(null);
+    // Set when the email typed in the user form already belongs to someone
+    const [existingUserMatch, setExistingUserMatch] = useState<User | null>(null);
+    // Which field matched the existing user: "email" or "phone"
+    const [existingUserField, setExistingUserField] = useState<"email" | "phone">("email");
+    const [isSendingResetLink, setIsSendingResetLink] = useState(false);
+    const [resetLinkStatus, setResetLinkStatus] = useState<{
+        type: "success" | "error";
+        text: string;
+    } | null>(null);
 
     // Delete confirmation modal states
     const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -180,7 +196,9 @@ function AdminPageContent() {
         name: "",
         slug: "",
         description: "",
-        price: 0,
+        price: 0, // Android app price
+        // Website add-on: "" = no website option, 0 = included free, > 0 = add-on
+        web_addon_price: "",
         is_featured: false,
         cover_image: null as File | null,
     });
@@ -326,7 +344,7 @@ function AdminPageContent() {
 
     const fetchData = async () => {
         // Products/Orders tabs manage their own fetching to keep this page stable
-        if (activeTab === "products" || activeTab === "offer_products" || activeTab === "orders") {
+        if (activeTab === "products" || activeTab === "offer_products" || activeTab === "orders" || activeTab === "course_access") {
             setLoading(false);
             setError(null);
             return;
@@ -345,17 +363,7 @@ function AdminPageContent() {
             if (activeTab === "dashboard") {
                 // Stats already fetched above
             } else if (activeTab === "users") {
-                const usersResponse = await adminApi.getAllUsers(1, 50);
-                if (usersResponse.success && usersResponse.data) {
-                    // Backend returns { users: [], pagination: {} }
-                    const usersData = usersResponse.data;
-                    if (usersData.users && Array.isArray(usersData.users)) {
-                        setUsers(usersData.users);
-                    } else if (Array.isArray(usersData as any)) {
-                        // Fallback: if it's already an array
-                        setUsers(usersData as any);
-                    }
-                }
+                // UsersTab searches and pages users on the server itself
             } else if (activeTab === "requests") {
                 const response = await adminApi.getAllCoursePurchases(1, 50);
                 if (response.success && response.data) {
@@ -638,9 +646,13 @@ function AdminPageContent() {
             first_name: "",
             last_name: "",
             role: "user",
+            is_active: true,
+            phone: "",
         });
         setError(null);
         setUserFormSuccess(null);
+        setExistingUserMatch(null);
+        setResetLinkStatus(null);
         setIsUserModalOpen(true);
     };
 
@@ -652,10 +664,36 @@ function AdminPageContent() {
             first_name: user.first_name || "",
             last_name: user.last_name || "",
             role: (user.role as "user" | "admin") || "user",
+            is_active: user.is_active !== false,
+            phone: user.phone || "",
         });
         setError(null);
         setUserFormSuccess(null);
+        setExistingUserMatch(null);
+        setResetLinkStatus(null);
         setIsUserModalOpen(true);
+    };
+
+    // Admin emails the user a reset link; the admin never sees the password
+    const handleSendResetLink = async () => {
+        if (!editingUser) return;
+        setIsSendingResetLink(true);
+        setResetLinkStatus(null);
+        try {
+            const response = await adminApi.sendPasswordReset(editingUser.id);
+            setResetLinkStatus({
+                type: "success",
+                text: response.message || "Password reset link sent.",
+            });
+        } catch (caught) {
+            const err = caught as ApiClientError;
+            setResetLinkStatus({
+                type: "error",
+                text: err.message || "Could not send the reset link.",
+            });
+        } finally {
+            setIsSendingResetLink(false);
+        }
     };
 
     const handleDeleteUser = (user: User) => {
@@ -696,6 +734,7 @@ function AdminPageContent() {
             if (response.success) {
                 setDeleteSuccess("User deleted successfully!");
                 // Refresh users list
+                setUsersRefreshKey((k) => k + 1);
                 await fetchData();
                 // Close modal after 1.5 seconds
                 setTimeout(() => {
@@ -717,8 +756,10 @@ function AdminPageContent() {
         setIsSubmittingUser(true);
         setError(null);
         setUserFormSuccess(null);
+        setExistingUserMatch(null);
 
         try {
+            let response;
             if (editingUser) {
                 // Update existing user
                 const updateData: any = {
@@ -732,60 +773,51 @@ function AdminPageContent() {
                 if (userFormData.password) {
                     updateData.password = userFormData.password;
                 }
-
-                const response = await adminApi.updateUser(
-                    editingUser.id,
-                    updateData
-                );
-                if (response.success) {
-                    setUserFormSuccess("User updated successfully!");
-                    // Refresh users list
-                    await fetchData();
-                    // Close modal after 1.5 seconds
-                    setTimeout(() => {
-                        setIsUserModalOpen(false);
-                        setUserFormSuccess(null);
-                        setError(null);
-                    }, 1500);
+                if (userFormData.is_active !== (editingUser.is_active !== false)) {
+                    updateData.is_active = userFormData.is_active;
                 }
+                if (userFormData.phone.trim() !== (editingUser.phone || "")) {
+                    // "" removes the number
+                    updateData.phone = userFormData.phone.trim();
+                }
+
+                response = await adminApi.updateUser(editingUser.id, updateData);
             } else {
-                // Create new user
-                if (!userFormData.password) {
-                    setError("Password is required for new users");
-                    setIsSubmittingUser(false);
-                    return;
-                }
-
-                const response = await adminApi.createUser({
+                // Create new user. No password: they're emailed a link to set one.
+                response = await adminApi.createUser({
                     email: userFormData.email,
-                    password: userFormData.password,
+                    password: userFormData.password || undefined,
                     first_name: userFormData.first_name,
                     last_name: userFormData.last_name,
                     role: userFormData.role,
+                    phone: userFormData.phone.trim() || undefined,
                 });
-
-                if (response.success) {
-                    setUserFormSuccess("User created successfully!");
-                    // Refresh users list
-                    await fetchData();
-                    // Close modal after 1.5 seconds
-                    setTimeout(() => {
-                        setIsUserModalOpen(false);
-                        setUserFormSuccess(null);
-                        setError(null);
-                        // Reset form
-                        setUserFormData({
-                            email: "",
-                            password: "",
-                            first_name: "",
-                            last_name: "",
-                            role: "user",
-                        });
-                    }, 1500);
-                }
             }
-        } catch (err: any) {
-            setError(err.message || "Failed to save user");
+
+            if (response.success) {
+                setUserFormSuccess(
+                    response.message ||
+                        (editingUser ? "User updated successfully!" : "User created successfully!")
+                );
+                setUsersRefreshKey((k) => k + 1);
+                await fetchData();
+                // Close after a moment (longer when there's an email to read about)
+                setTimeout(() => {
+                    setIsUserModalOpen(false);
+                    setUserFormSuccess(null);
+                    setError(null);
+                }, response.message && response.message.length > 40 ? 3000 : 1500);
+            }
+        } catch (caught) {
+            const err = caught as ApiClientError;
+            const data = err.data;
+            if (data?.code === "USER_EXISTS" && data.data?.existing_user) {
+                // Show who has this email, with edit/delete options
+                setExistingUserMatch(data.data.existing_user);
+                setExistingUserField(data.field === "phone" ? "phone" : "email");
+            } else {
+                setError(data?.errors?.[0]?.msg || err.message || "Failed to save user");
+            }
             setUserFormSuccess(null);
         } finally {
             setIsSubmittingUser(false);
@@ -835,6 +867,7 @@ function AdminPageContent() {
             slug: "",
             description: "",
             price: 0,
+            web_addon_price: "",
             is_featured: false,
             cover_image: null,
         });
@@ -850,7 +883,11 @@ function AdminPageContent() {
             name: course.name || "",
             slug: course.slug || "",
             description: course.description || "",
-            price: course.price || 0,
+            price: Number(course.app_price ?? course.price) || 0,
+            web_addon_price:
+                course.web_addon_price === null || course.web_addon_price === undefined
+                    ? ""
+                    : String(course.web_addon_price),
             is_featured: course.is_featured || false,
             cover_image: null,
         });
@@ -902,6 +939,21 @@ function AdminPageContent() {
         setCourseFormSuccess(null);
 
         try {
+            const appPrice = Number(courseFormData.price);
+            const addonText = String(courseFormData.web_addon_price).trim();
+            const addonPrice = addonText === "" ? null : Number(addonText);
+            if (!Number.isFinite(appPrice) || appPrice < 0) {
+                throw new Error("App price must be 0 or more.");
+            }
+            if (addonPrice !== null && (!Number.isFinite(addonPrice) || addonPrice < 0)) {
+                throw new Error("Website add-on price must be 0 or more, or left empty.");
+            }
+            const pricePayload = {
+                app_price: appPrice,
+                price: appPrice,
+                web_addon_price: addonPrice,
+            };
+
             // Auto-generate slug if not provided
             const slug =
                 courseFormData.slug || generateSlug(courseFormData.name);
@@ -925,7 +977,7 @@ function AdminPageContent() {
                     name: courseFormData.name,
                     slug: slug,
                     description: courseFormData.description,
-                    price: parseFloat(courseFormData.price.toString()),
+                    ...pricePayload,
                     is_featured: courseFormData.is_featured,
                     cover_image: coverImageUrl || undefined,
                 });
@@ -976,7 +1028,7 @@ function AdminPageContent() {
                     name: courseFormData.name,
                     slug: slug,
                     description: courseFormData.description || "",
-                    price: parseFloat(courseFormData.price.toString()),
+                    ...pricePayload,
                     is_featured: courseFormData.is_featured,
                 };
 
@@ -1001,6 +1053,7 @@ function AdminPageContent() {
                             slug: "",
                             description: "",
                             price: 0,
+                            web_addon_price: "",
                             is_featured: false,
                             cover_image: null,
                         });
@@ -1668,13 +1721,15 @@ function AdminPageContent() {
 
                 {activeTab === "users" && (
                     <UsersTab
-                        users={users}
+                        refreshKey={usersRefreshKey}
                         onAddUser={handleAddUser}
                         onEditUser={handleEditUser}
                         onDeleteUser={handleDeleteUser}
                         onViewLoginDetails={handleViewLoginDetails}
                     />
                 )}
+
+                {activeTab === "course_access" && <CourseAccessTab />}
 
                 {activeTab === "requests" && (
                     <RequestsTab coursePurchases={coursePurchases} />
@@ -1788,7 +1843,7 @@ function AdminPageContent() {
                             >
                                 {/* Success Message */}
                                 {userFormSuccess && (
-                                    <div className="p-4 bg-green-50 border border-green-200 rounded-lg flex items-center space-x-2">
+                                    <div className="p-4 bg-green-50 border border-green-200 rounded-lg flex items-center space-x-2" role="status">
                                         <CheckCircle className="w-5 h-5 text-green-600 shrink-0" />
                                         <p className="text-sm text-green-600 font-medium">
                                             {userFormSuccess}
@@ -1798,11 +1853,58 @@ function AdminPageContent() {
 
                                 {/* Error Message */}
                                 {error && (
-                                    <div className="p-4 bg-red-50 border border-red-200 rounded-lg flex items-center space-x-2">
+                                    <div className="p-4 bg-red-50 border border-red-200 rounded-lg flex items-center space-x-2" role="alert">
                                         <XCircle className="w-5 h-5 text-red-600 shrink-0" />
                                         <p className="text-sm text-red-600 font-medium">
                                             {error}
                                         </p>
+                                    </div>
+                                )}
+
+                                {/* Email already belongs to a user: offer to edit or delete them */}
+                                {existingUserMatch && (
+                                    <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg space-y-3" role="alert">
+                                        <div className="flex items-start space-x-2">
+                                            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                                            <div className="text-sm">
+                                                <p className="font-semibold text-amber-900">
+                                                    {existingUserField === "phone"
+                                                        ? "This mobile number belongs to another user"
+                                                        : editingUser
+                                                            ? "This email belongs to another user"
+                                                            : "A user with this email already exists"}
+                                                </p>
+                                                <p className="text-amber-800 mt-1">
+                                                    {existingUserMatch.first_name}{" "}
+                                                    {existingUserMatch.last_name} ·{" "}
+                                                    {existingUserMatch.email} ·{" "}
+                                                    {existingUserMatch.phone ? `${existingUserMatch.phone} · ` : ""}
+                                                    {existingUserMatch.role || "user"}
+                                                    {existingUserMatch.is_active === false && " · inactive"}
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleEditUser(existingUserMatch)}
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-white bg-brand-red rounded-lg hover:bg-red-800 transition-colors"
+                                            >
+                                                <Edit2 className="w-4 h-4" />
+                                                Edit this user
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setIsUserModalOpen(false);
+                                                    handleDeleteUser(existingUserMatch);
+                                                }}
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 transition-colors"
+                                            >
+                                                <Trash2 className="w-4 h-4" />
+                                                Delete this user
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
 
@@ -1863,17 +1965,47 @@ function AdminPageContent() {
                                     />
                                 </div>
 
-                                {/* Password */}
+                                {/* Phone (optional) */}
                                 <div>
-                                    <label className="block text-sm font-medium text-slate-900 mb-2">
-                                        Password{" "}
-                                        {editingUser
-                                            ? "(leave blank to keep unchanged)"
-                                            : "*"}
+                                    <label
+                                        htmlFor="user-form-phone"
+                                        className="block text-sm font-medium text-slate-900 mb-2"
+                                    >
+                                        Mobile number (optional)
                                     </label>
                                     <input
+                                        id="user-form-phone"
+                                        type="tel"
+                                        inputMode="tel"
+                                        value={userFormData.phone}
+                                        onChange={(e) =>
+                                            setUserFormData({
+                                                ...userFormData,
+                                                phone: e.target.value,
+                                            })
+                                        }
+                                        placeholder="98765 43210"
+                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-brand-red focus:border-transparent"
+                                    />
+                                    <p className="mt-1 text-xs text-gray-500">
+                                        One account per number. Saved as +91…
+                                    </p>
+                                </div>
+
+                                {/* Password */}
+                                <div>
+                                    <label
+                                        htmlFor="user-form-password"
+                                        className="block text-sm font-medium text-slate-900 mb-2"
+                                    >
+                                        {editingUser
+                                            ? "New password (leave blank to keep unchanged)"
+                                            : "Password (optional)"}
+                                    </label>
+                                    <input
+                                        id="user-form-password"
                                         type="password"
-                                        required={!editingUser}
+                                        autoComplete="new-password"
                                         value={userFormData.password}
                                         onChange={(e) =>
                                             setUserFormData({
@@ -1881,9 +2013,63 @@ function AdminPageContent() {
                                                 password: e.target.value,
                                             })
                                         }
-                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#B00000] focus:border-transparent"
+                                        aria-describedby="user-form-password-hint"
+                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-brand-red focus:border-transparent"
                                     />
+                                    <p id="user-form-password-hint" className="mt-1 text-xs text-gray-500">
+                                        {editingUser
+                                            ? "At least 8 characters with uppercase, lowercase and a number. Changing it logs the user out of all devices."
+                                            : "Leave blank to email the user a link to set their own password. Otherwise: at least 8 characters with uppercase, lowercase and a number."}
+                                    </p>
                                 </div>
+
+                                {/* Account status and password reset (edit only) */}
+                                {editingUser && (
+                                    <div className="rounded-lg border border-gray-200 p-4 space-y-3">
+                                        <label className="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={userFormData.is_active}
+                                                onChange={(e) =>
+                                                    setUserFormData({
+                                                        ...userFormData,
+                                                        is_active: e.target.checked,
+                                                    })
+                                                }
+                                                className="h-4 w-4 accent-brand-red"
+                                            />
+                                            Account active
+                                        </label>
+                                        <div>
+                                            <button
+                                                type="button"
+                                                onClick={handleSendResetLink}
+                                                disabled={isSendingResetLink}
+                                                className="inline-flex items-center gap-2 text-sm font-medium text-brand-red hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
+                                            >
+                                                {isSendingResetLink ? (
+                                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                                ) : (
+                                                    <KeyRound className="w-4 h-4" />
+                                                )}
+                                                {isSendingResetLink
+                                                    ? "Sending…"
+                                                    : "Email a password reset link"}
+                                            </button>
+                                            <p className="mt-1 text-xs text-gray-500">
+                                                The user chooses a new password from the email. The link works for 24 hours.
+                                            </p>
+                                            {resetLinkStatus && (
+                                                <p
+                                                    role="status"
+                                                    className={`mt-2 text-sm ${resetLinkStatus.type === "success" ? "text-green-700" : "text-red-600"}`}
+                                                >
+                                                    {resetLinkStatus.text}
+                                                </p>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
 
                                 {/* Role */}
                                 <div>
@@ -2547,29 +2733,69 @@ function AdminPageContent() {
                                     />
                                 </div>
 
-                                {/* Price */}
-                                <div>
-                                    <label className="block text-sm font-medium text-slate-900 mb-2">
-                                        Price (₹) *
-                                    </label>
-                                    <input
-                                        type="number"
-                                        required
-                                        min="0"
-                                        step="0.01"
-                                        value={courseFormData.price}
-                                        onChange={(e) =>
-                                            setCourseFormData({
-                                                ...courseFormData,
-                                                price:
-                                                    parseFloat(
-                                                        e.target.value
-                                                    ) || 0,
-                                            })
-                                        }
-                                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#B00000] focus:border-transparent"
-                                        placeholder="0.00"
-                                    />
+                                {/* Prices: the app version, and the optional website add-on */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                        <label
+                                            htmlFor="course-app-price"
+                                            className="block text-sm font-medium text-slate-900 mb-2"
+                                        >
+                                            App price (₹) *
+                                        </label>
+                                        <input
+                                            id="course-app-price"
+                                            type="number"
+                                            required
+                                            min="0"
+                                            step="0.01"
+                                            inputMode="decimal"
+                                            value={courseFormData.price}
+                                            onChange={(e) =>
+                                                setCourseFormData({
+                                                    ...courseFormData,
+                                                    price:
+                                                        parseFloat(
+                                                            e.target.value
+                                                        ) || 0,
+                                                })
+                                            }
+                                            aria-describedby="course-app-price-hint"
+                                            className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-brand-red focus:border-transparent"
+                                            placeholder="0.00"
+                                        />
+                                        <p id="course-app-price-hint" className="mt-1 text-xs text-gray-500">
+                                            Watching in the Android app.
+                                        </p>
+                                    </div>
+                                    <div>
+                                        <label
+                                            htmlFor="course-web-addon-price"
+                                            className="block text-sm font-medium text-slate-900 mb-2"
+                                        >
+                                            Website add-on (₹)
+                                        </label>
+                                        <input
+                                            id="course-web-addon-price"
+                                            type="number"
+                                            min="0"
+                                            step="0.01"
+                                            inputMode="decimal"
+                                            value={courseFormData.web_addon_price}
+                                            onChange={(e) =>
+                                                setCourseFormData({
+                                                    ...courseFormData,
+                                                    web_addon_price: e.target.value,
+                                                })
+                                            }
+                                            aria-describedby="course-web-addon-hint"
+                                            className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-brand-red focus:border-transparent"
+                                            placeholder="Empty = app only"
+                                        />
+                                        <p id="course-web-addon-hint" className="mt-1 text-xs text-gray-500">
+                                            Optional extra to also watch on the website.
+                                            Empty: app only. 0: website included free.
+                                        </p>
+                                    </div>
                                 </div>
 
                                 {/* Cover Image Upload */}

@@ -1,7 +1,15 @@
 "use client";
 
+import { usePathname } from "next/navigation";
+
 export default function WhatsAppFloatingButton() {
+    const pathname = usePathname();
     const phoneNumber = "918714388741"; // +91 8714388741 without spaces and +
+
+    // Admin pages: the button sat on top of modal Save buttons on mobile
+    // (it is z-1000, admin modals are z-50), and admins don't need it.
+    if (pathname?.startsWith("/admin")) return null;
+
     const whatsappUrl = `https://wa.me/${phoneNumber}`;
 
     return (

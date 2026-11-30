@@ -27,6 +27,8 @@ export default function ResetPasswordDrawer({
 }: ResetPasswordDrawerProps) {
     const router = useRouter();
     const searchParams = useSearchParams();
+    // Link from the "account created for you" email: first password, not a reset
+    const isSetup = searchParams?.get("setup") === "1";
     const [token, setToken] = useState<string>("");
     const [password, setPassword] = useState("");
     const [confirmPassword, setConfirmPassword] = useState("");
@@ -150,7 +152,7 @@ export default function ResetPasswordDrawer({
                     {/* Header */}
                     <div className="flex items-center justify-between p-6 border-b border-gray-200 dark:border-slate-700">
                         <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                            Reset Password
+                            {isSetup ? "Set Your Password" : "Reset Password"}
                         </h2>
                         <button
                             onClick={handleClose}
@@ -169,11 +171,14 @@ export default function ResetPasswordDrawer({
                                     <CheckCircle className="w-8 h-8 text-green-600 dark:text-green-400" />
                                 </div>
                                 <h3 className="text-xl font-semibold text-slate-900 dark:text-white mb-2">
-                                    Password Reset Successful
+                                    {isSetup
+                                        ? "Password Set"
+                                        : "Password Reset Successful"}
                                 </h3>
                                 <p className="text-gray-600 dark:text-gray-400 mb-6">
-                                    Your password has been successfully reset.
-                                    You can now login with your new password.
+                                    {isSetup
+                                        ? "Your password is set. You can now log in with your email address and this password."
+                                        : "Your password has been successfully reset. You can now login with your new password."}
                                 </p>
                                 <button
                                     onClick={handleGoToLogin}
@@ -351,7 +356,7 @@ export default function ResetPasswordDrawer({
                                             Resetting...
                                         </>
                                     ) : (
-                                        "Reset Password"
+                                        isSetup ? "Set Password" : "Reset Password"
                                     )}
                                 </button>
                             </form>

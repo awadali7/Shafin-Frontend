@@ -8,6 +8,13 @@ import type {
 } from "./types";
 
 // Admin API Response Types
+export type UserListFilter =
+    | "all"
+    | "admin"
+    | "student_kyc"
+    | "business_kyc"
+    | "both_kyc";
+
 export interface UsersResponse {
     users: User[];
     pagination: {
@@ -16,6 +23,47 @@ export interface UsersResponse {
         total: number;
         pages: number;
     };
+    // Users per filter pill for the current search
+    counts?: Record<UserListFilter, number>;
+}
+
+// One course purchase/grant with its access type and device lock
+export interface CourseAccessEntry {
+    id: string;
+    user_id: string;
+    user_email: string;
+    user_first_name: string | null;
+    user_last_name: string | null;
+    course_id: string;
+    course_name: string;
+    access_start: string;
+    access_end: string;
+    is_active: boolean;
+    app_access: boolean;
+    web_access: boolean;
+    source: "purchase" | "admin_grant" | "request";
+    device_bound: boolean;
+    device_model: string | null;
+    device_bound_at: string | null;
+    device_last_seen_at: string | null;
+    resets_last_year: number;
+    last_reset_at: string | null;
+    last_reset_by: string | null;
+    created_at: string;
+}
+
+export interface CourseAccessResponse {
+    access: CourseAccessEntry[];
+    // Device resets allowed per purchase per 12 months (0 = no limit)
+    reset_limit: number;
+    pagination: { page: number; limit: number; total: number; pages: number };
+}
+
+// Body of a 409 when an email already belongs to a user
+export interface UserExistsError {
+    code: "USER_EXISTS";
+    message: string;
+    data: { existing_user: User };
 }
 
 export interface RequestsResponse {
@@ -64,18 +112,20 @@ export const adminApi = {
         return apiClient.get<AdminDashboardData>("/admin/dashboard");
     },
 
-    // Get all users (with pagination support)
+    // Get users: searched and paged on the server (max 100 per page)
     getAllUsers: async (
         page: number = 1,
         limit: number = 50,
         role?: string,
-        search?: string
+        search?: string,
+        filter?: UserListFilter
     ): Promise<ApiResponse<UsersResponse>> => {
         const params = new URLSearchParams();
         params.append("page", page.toString());
         params.append("limit", limit.toString());
         if (role) params.append("role", role);
         if (search) params.append("search", search);
+        if (filter && filter !== "all") params.append("filter", filter);
 
         return apiClient.get<UsersResponse>(
             `/admin/users?${params.toString()}`
@@ -114,21 +164,28 @@ export const adminApi = {
         );
     },
 
-    // Create user (Admin only)
+    // Create user (Admin only). Without a password, the user is emailed a
+    // link to set their own.
     createUser: async (data: {
         email: string;
-        password: string;
+        password?: string;
         first_name: string;
         last_name: string;
         role?: "user" | "admin";
-    }): Promise<ApiResponse<User>> => {
+        phone?: string;
+    }): Promise<ApiResponse<User> & { setup_email_sent?: boolean | null }> => {
         return apiClient.post<User>("/admin/users", data);
+    },
+
+    // Email the user a password reset link (Admin only)
+    sendPasswordReset: async (id: string): Promise<ApiResponse<void>> => {
+        return apiClient.post<void>(`/admin/users/${id}/send-password-reset`);
     },
 
     // Update user (Admin only)
     updateUser: async (
         id: string,
-        data: Partial<User> & { password?: string }
+        data: Partial<User> & { password?: string; is_active?: boolean; phone?: string | null }
     ): Promise<ApiResponse<User>> => {
         return apiClient.put<User>(`/admin/users/${id}`, data);
     },
@@ -236,5 +293,34 @@ export const adminApi = {
         user_id: string;
     }): Promise<ApiResponse<any>> => {
         return apiClient.post<any>("/admin/digital-files/revoke-access", data);
+    },
+
+    // Course access list: access type and device status per purchase
+    getCourseAccess: async (
+        page: number = 1,
+        limit: number = 25,
+        search?: string
+    ): Promise<ApiResponse<CourseAccessResponse>> => {
+        const params = new URLSearchParams();
+        params.append("page", page.toString());
+        params.append("limit", limit.toString());
+        if (search) params.append("search", search);
+        return apiClient.get<CourseAccessResponse>(`/admin/course-access?${params.toString()}`);
+    },
+
+    // Free a purchase's app device (logged; limited per year unless overridden)
+    resetCourseDevice: async (
+        id: string,
+        data: { reason?: string; override?: boolean } = {}
+    ): Promise<ApiResponse<{ resets_used: number; limit: number; limit_overridden: boolean }>> => {
+        return apiClient.post(`/admin/course-access/${id}/reset-device`, data);
+    },
+
+    // Give or remove website playback for one purchase
+    setCourseWebAccess: async (
+        id: string,
+        webAccess: boolean
+    ): Promise<ApiResponse<{ id: string; app_access: boolean; web_access: boolean }>> => {
+        return apiClient.patch(`/admin/course-access/${id}`, { web_access: webAccess });
     },
 };

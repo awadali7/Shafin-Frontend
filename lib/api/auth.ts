@@ -5,6 +5,8 @@ import type {
     LoginRequest,
     RegisterRequest,
     AuthResponse,
+    CodeChallenge,
+    SignupStartRequest,
     UpdateProfileRequest,
     UserDashboardData,
 } from "./types";
@@ -30,6 +32,47 @@ export const authApi = {
         }
 
         return response;
+    },
+
+    // Sign-up step 1: check details, email a 6-digit code (no account yet)
+    signupStart: async (
+        data: SignupStartRequest
+    ): Promise<ApiResponse<CodeChallenge>> => {
+        return apiClient.post<CodeChallenge>("/auth/signup/start", data);
+    },
+
+    // Sign-up step 2: the right code creates the account and logs in
+    signupVerify: async (
+        challengeId: string,
+        code: string
+    ): Promise<ApiResponse<AuthResponse>> => {
+        const response = await apiClient.post<AuthResponse>("/auth/signup/verify", {
+            challenge_id: challengeId,
+            code,
+        });
+        if (response.success && response.data) {
+            apiClient.setToken(response.data.token);
+            if (response.data.refreshToken) {
+                apiClient.setRefreshToken(response.data.refreshToken);
+            }
+            apiClient.setUser(response.data.user);
+        }
+        return response;
+    },
+
+    // Logged in: email a code to verify this account's email
+    verifyEmailStart: async (): Promise<ApiResponse<CodeChallenge>> => {
+        return apiClient.post<CodeChallenge>("/auth/verify-email/start");
+    },
+
+    verifyEmailConfirm: async (
+        challengeId: string,
+        code: string
+    ): Promise<ApiResponse<{ email_verified: boolean }>> => {
+        return apiClient.post<{ email_verified: boolean }>("/auth/verify-email/confirm", {
+            challenge_id: challengeId,
+            code,
+        });
     },
 
     // Login user

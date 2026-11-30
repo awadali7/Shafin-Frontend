@@ -7,6 +7,7 @@ interface AdminTabsProps {
     | "dashboard"
     | "users"
     | "requests"
+    | "course_access"
     | "courses"
     | "blogs"
     | "kyc"
@@ -26,6 +27,7 @@ interface AdminTabsProps {
             | "dashboard"
             | "users"
             | "requests"
+            | "course_access"
             | "courses"
             | "blogs"
             | "kyc"
@@ -60,6 +62,7 @@ export const AdminTabs: React.FC<AdminTabsProps> = ({
         { id: "dashboard" as const, label: "Dashboard" },
         { id: "users" as const, label: "Users" },
         { id: "requests" as const, label: "Course Purchases" },
+        { id: "course_access" as const, label: "Course Access" },
         { id: "courses" as const, label: "Courses" },
         { id: "products" as const, label: "Products" },
         { id: "offer_products" as const, label: "Offer Products" },

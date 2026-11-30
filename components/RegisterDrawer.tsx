@@ -4,8 +4,10 @@ import React, { useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
-import { X, Mail, Lock, User, Eye, EyeOff, Loader2 } from "lucide-react";
+import { X, Mail, Lock, User, Eye, EyeOff, Loader2, Phone, ArrowLeft } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
+import { authApi } from "@/lib/api/auth";
+import type { ApiClientError } from "@/lib/api/types";
 import {
     getAndClearRedirectPath,
     setRedirectPath,
@@ -27,7 +29,7 @@ export default function RegisterDrawer({
 }: RegisterDrawerProps) {
     const router = useRouter();
     const pathname = usePathname();
-    const { register, isAuth } = useAuth();
+    const { completeSignup, isAuth } = useAuth();
 
     const [formData, setFormData] = useState({
         email: "",
@@ -35,7 +37,13 @@ export default function RegisterDrawer({
         confirmPassword: "",
         first_name: "",
         last_name: "",
+        phone: "", // optional
     });
+    // Sign-up is two steps: details -> 6-digit code emailed -> account created
+    const [step, setStep] = useState<"details" | "code">("details");
+    const [challenge, setChallenge] = useState<{ id: string; destination: string } | null>(null);
+    const [code, setCode] = useState("");
+    const [resendIn, setResendIn] = useState(0);
     const [showPassword, setShowPassword] = useState(false);
     const [showConfirmPassword, setShowConfirmPassword] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
@@ -43,6 +51,13 @@ export default function RegisterDrawer({
     const [validationErrors, setValidationErrors] = useState<{
         [key: string]: string;
     }>({});
+
+    // Count down until a new code may be requested
+    React.useEffect(() => {
+        if (step !== "code" || resendIn <= 0) return;
+        const timer = setInterval(() => setResendIn((s) => Math.max(s - 1, 0)), 1000);
+        return () => clearInterval(timer);
+    }, [step, resendIn]);
 
     // Preserve current path when drawer opens
     React.useEffect(() => {
@@ -114,6 +129,13 @@ export default function RegisterDrawer({
             errors.password = "Password is required";
         } else if (formData.password.length < 6) {
             errors.password = "Password must be at least 6 characters";
+        } else if (!/(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/.test(formData.password)) {
+            errors.password = "Use an uppercase letter, a lowercase letter and a number";
+        }
+
+        const phoneDigits = formData.phone.replace(/\D/g, "");
+        if (formData.phone.trim() && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
+            errors.phone = "Enter a 10-digit mobile number, or leave it empty";
         }
 
         if (!formData.confirmPassword) {
@@ -124,6 +146,71 @@ export default function RegisterDrawer({
 
         setValidationErrors(errors);
         return Object.keys(errors).length === 0;
+    };
+
+    // After the account exists: same redirect as before
+    const finishSignup = () => {
+        onClose();
+        if (!preventRedirect) {
+            // Use redirect path or default to user type selection page
+            const redirectPath = getAndClearRedirectPath();
+            if (redirectPath) {
+                // Redirect to user type selection with the intended destination
+                router.push(`/choose-user-type?redirect=${encodeURIComponent(redirectPath)}`);
+            } else if (pathname && shouldPreserveRedirect(pathname)) {
+                // Redirect to user type selection with current page as destination
+                router.push(`/choose-user-type?redirect=${encodeURIComponent(pathname)}`);
+            } else {
+                // Default: redirect to user type selection then dashboard
+                router.push("/choose-user-type?redirect=/dashboard");
+            }
+        }
+    };
+
+    // Step 1: check the details on the server and email a code
+    const sendCode = async () => {
+        const response = await authApi.signupStart({
+            email: formData.email.trim(),
+            password: formData.password,
+            first_name: formData.first_name.trim(),
+            last_name: formData.last_name.trim(),
+            phone: formData.phone.trim() || undefined,
+        });
+        if (!response.data) throw new Error(response.message || "Could not send the code");
+        setChallenge({ id: response.data.challenge_id, destination: response.data.destination || formData.email });
+        setCode("");
+        setResendIn(response.data.resend_after_seconds || 60);
+        setStep("code");
+    };
+
+    // Step 2: the right code creates the account and logs in
+    const handleVerify = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!challenge) return;
+        setError(null);
+        setIsSubmitting(true);
+        try {
+            await completeSignup(challenge.id, code.trim());
+            finishSignup();
+        } catch (caught) {
+            const err = caught as ApiClientError;
+            setError(err.data?.errors?.[0]?.msg || err.message || "That code didn't work. Try again.");
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
+
+    const handleResend = async () => {
+        setError(null);
+        setIsSubmitting(true);
+        try {
+            await sendCode();
+        } catch (caught) {
+            const err = caught as ApiClientError;
+            setError(err.message || "Could not send a new code.");
+        } finally {
+            setIsSubmitting(false);
+        }
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -138,28 +225,16 @@ export default function RegisterDrawer({
         setIsSubmitting(true);
 
         try {
-            await register({
-                email: formData.email,
-                password: formData.password,
-                first_name: formData.first_name.trim(),
-                last_name: formData.last_name.trim(),
-            });
-            onClose();
-            if (!preventRedirect) {
-                // Use redirect path or default to user type selection page
-                const redirectPath = getAndClearRedirectPath();
-                if (redirectPath) {
-                    // Redirect to user type selection with the intended destination
-                    router.push(`/choose-user-type?redirect=${encodeURIComponent(redirectPath)}`);
-                } else if (pathname && shouldPreserveRedirect(pathname)) {
-                    // Redirect to user type selection with current page as destination
-                    router.push(`/choose-user-type?redirect=${encodeURIComponent(pathname)}`);
-                } else {
-                    // Default: redirect to user type selection then dashboard
-                    router.push("/choose-user-type?redirect=/dashboard");
-                }
-            }
+            await sendCode();
         } catch (err: any) {
+            // Email or phone already used by an account
+            if (err?.data?.code === "EMAIL_TAKEN" || err?.data?.code === "PHONE_TAKEN") {
+                setValidationErrors({
+                    [err.data.code === "EMAIL_TAKEN" ? "email" : "phone"]: err.data.message,
+                });
+                setError(null);
+                return;
+            }
             // Handle validation errors from backend
             if (err?.data?.errors && Array.isArray(err.data.errors)) {
                 const fieldErrors: { [key: string]: string } = {};
@@ -246,6 +321,7 @@ export default function RegisterDrawer({
                         )}
 
                         {/* Register Form */}
+                        {step === "details" ? (
                         <form onSubmit={handleSubmit} className="space-y-5">
                             {/* Name Fields Row */}
                             <div className="grid grid-cols-2 gap-4">
@@ -349,6 +425,39 @@ export default function RegisterDrawer({
                                     <p className="mt-1 text-xs text-red-600">
                                         {validationErrors.email}
                                     </p>
+                                )}
+                            </div>
+
+                            {/* Phone (optional) */}
+                            <div>
+                                <label
+                                    htmlFor="drawer-register-phone"
+                                    className="block text-sm font-medium text-slate-900 mb-2"
+                                >
+                                    Mobile Number <span className="font-normal text-gray-500">(optional)</span>
+                                </label>
+                                <div className="relative">
+                                    <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
+                                        <Phone className="w-5 h-5 text-gray-400" />
+                                    </div>
+                                    <input
+                                        id="drawer-register-phone"
+                                        name="phone"
+                                        type="tel"
+                                        inputMode="tel"
+                                        autoComplete="tel"
+                                        value={formData.phone}
+                                        onChange={handleChange}
+                                        className={`block w-full pl-12 pr-4 py-3 border rounded-lg bg-white text-slate-900 placeholder-gray-400 focus:outline-none focus:ring-2 transition-all ${
+                                            validationErrors.phone
+                                                ? "border-red-300 focus:ring-red-500"
+                                                : "border-gray-300 focus:ring-brand-red focus:border-transparent"
+                                        }`}
+                                        placeholder="98765 43210"
+                                    />
+                                </div>
+                                {validationErrors.phone && (
+                                    <p className="mt-1 text-xs text-red-600">{validationErrors.phone}</p>
                                 )}
                             </div>
 
@@ -463,13 +572,72 @@ export default function RegisterDrawer({
                                 {isSubmitting ? (
                                     <>
                                         <Loader2 className="w-5 h-5 animate-spin" />
-                                        <span>Creating account...</span>
+                                        <span>Sending code...</span>
                                     </>
                                 ) : (
-                                    <span>Create Account</span>
+                                    <span>Continue</span>
                                 )}
                             </button>
                         </form>
+                        ) : (
+                        <form onSubmit={handleVerify} className="space-y-5">
+                            <p className="text-sm text-slate-700">
+                                We sent a 6-digit code to <strong>{challenge?.destination}</strong>.
+                                Enter it to create your account. It expires in 10 minutes.
+                            </p>
+                            <div>
+                                <label htmlFor="drawer-register-code" className="block text-sm font-medium text-slate-900 mb-2">
+                                    Code
+                                </label>
+                                <input
+                                    id="drawer-register-code"
+                                    name="code"
+                                    type="text"
+                                    inputMode="numeric"
+                                    autoComplete="one-time-code"
+                                    pattern="[0-9]{6}"
+                                    maxLength={6}
+                                    required
+                                    autoFocus
+                                    value={code}
+                                    onChange={(e) => {
+                                        setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                                        if (error) setError(null);
+                                    }}
+                                    className="block w-full px-4 py-3 border border-gray-300 rounded-lg bg-white text-slate-900 text-center text-2xl tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-brand-red focus:border-transparent"
+                                    placeholder="••••••"
+                                />
+                            </div>
+                            <button
+                                type="submit"
+                                disabled={isSubmitting || code.length !== 6}
+                                className="w-full py-3 px-6 bg-brand-red text-white rounded-lg font-medium hover:bg-red-800 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                            >
+                                {isSubmitting ? <Loader2 className="w-5 h-5 animate-spin" /> : null}
+                                <span>{isSubmitting ? "Checking..." : "Create Account"}</span>
+                            </button>
+                            <div className="flex items-center justify-between text-sm">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setStep("details");
+                                        setError(null);
+                                    }}
+                                    className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                                >
+                                    <ArrowLeft className="w-4 h-4" /> Change details
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleResend}
+                                    disabled={isSubmitting || resendIn > 0}
+                                    className="text-brand-red hover:underline disabled:text-gray-400 disabled:no-underline"
+                                >
+                                    {resendIn > 0 ? `Send a new code in ${resendIn}s` : "Send a new code"}
+                                </button>
+                            </div>
+                        </form>
+                        )}
 
                         {/* Existing User Section */}
                         <div className="mt-8 pt-8 border-t border-gray-200">
